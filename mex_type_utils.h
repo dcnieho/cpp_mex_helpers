@@ -1,5 +1,7 @@
 #pragma once
+#include <array>
 #include <type_traits>
+#include <vector>
 
 #include "mex_type_utils_fwd.h"
 #include "always_false.h"
