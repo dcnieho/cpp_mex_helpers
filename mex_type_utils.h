@@ -1,5 +1,7 @@
 #pragma once
 #include <array>
+#include <cstring>
+#include <iterator>
 #include <type_traits>
 #include <vector>
 
@@ -114,7 +116,7 @@ namespace mxTypes {
 
     //// converters of generic data types to MATLAB variables
     //// to simple variables
-    inline mxArray* ToMatlab(std::string str_)
+    inline mxArray* ToMatlab(const std::string& str_)
     {
         return mxCreateString(str_.c_str());
     }
@@ -130,8 +132,7 @@ namespace mxTypes {
     }
 
     template<class Cont, typename... Extras>
-    requires Container<Cont>
-    mxArray* ToMatlab(Cont data_, Extras&&... extras_)
+    mxArray* containerToMatlab(Cont& data_, Extras&&... extras_)
     {
         mxArray* temp = nullptr;
         using V = typename Cont::value_type;
@@ -171,7 +172,7 @@ namespace mxTypes {
 
             if (!data_.empty())
             {
-                if constexpr (ContiguousStorage<Cont> && !typeDumpVectorOneAtATime_v<outputType> && sizeof...(Extras)==0)
+                if constexpr (ContiguousStorage<std::remove_const_t<Cont>> && !typeDumpVectorOneAtATime_v<outputType> && sizeof...(Extras)==0)
                 {
                     // contiguous storage, can memcopy, unless want to remove or convert each element after its copied
                     memcpy(storage, &data_[0], data_.size() * sizeof(data_[0]));
@@ -226,19 +227,33 @@ namespace mxTypes {
         return temp;
     }
 
+    template<class Cont, typename... Extras>
+    requires Container<Cont> && (!typeDumpVectorOneAtATime_v<typename Cont::value_type>)
+    mxArray* ToMatlab(const Cont& data_, Extras&&... extras_)
+    {
+        return containerToMatlab(data_, std::forward<Extras>(extras_)...);
+    }
+
+    template<class Cont, typename... Extras>
+    requires Container<Cont> && typeDumpVectorOneAtATime_v<typename Cont::value_type>
+    mxArray* ToMatlab(Cont data_, Extras&&... extras_)
+    {
+        return containerToMatlab(data_, std::forward<Extras>(extras_)...);
+    }
+
     inline mxArray* ToMatlab(std::monostate)
     {
         return mxCreateDoubleMatrix(0, 0, mxREAL);
     }
 
     template <class... Types>
-    mxArray* ToMatlab(std::variant<Types...> val_)
+    mxArray* ToMatlab(const std::variant<Types...>& val_)
     {
         return std::visit([](auto& a_) {return ToMatlab(a_); }, val_);
     }
 
     template <class T>
-    mxArray* ToMatlab(std::optional<T> val_)
+    mxArray* ToMatlab(const std::optional<T>& val_)
     {
         if (!val_)
             return mxCreateDoubleMatrix(0, 0, mxREAL);
@@ -247,7 +262,7 @@ namespace mxTypes {
     }
 
     template <class T>
-    mxArray* ToMatlab(std::shared_ptr<T> val_)
+    mxArray* ToMatlab(const std::shared_ptr<T>& val_)
     {
         if (!val_)
             return mxCreateDoubleMatrix(0, 0, mxREAL);
@@ -263,12 +278,12 @@ namespace mxTypes {
             )
         &&
             std::is_convertible_v<typename Cont<Args...>::key_type, std::string>
-    mxArray* ToMatlab(Cont<Args...> data_)
+    mxArray* ToMatlab(const Cont<Args...>& data_)
     {
         // get all keys
         std::vector<std::string> keys;
         for (auto&& [key, val]: data_)
-            keys.push_back(std::move(key));
+            keys.emplace_back(key);
         // get a vector of pointers to beginning of strings, so we can pass it to the C API of mxCreateStructMatrix
         std::vector<const char*> fields;
         for (const auto& k: keys)
@@ -289,7 +304,7 @@ namespace mxTypes {
         is_specialization_v<Cont<Args...>, std::unordered_set> ||
         is_specialization_v<Cont<Args...>, std::multiset> ||
         is_specialization_v<Cont<Args...>, std::unordered_multiset>
-    mxArray* ToMatlab(Cont<Args...> data_)
+    mxArray* ToMatlab(const Cont<Args...>& data_)
     {
         auto   rCount = static_cast<mwSize>(data_.size());
         mwSize cCount = 1;
@@ -310,16 +325,19 @@ namespace mxTypes {
     requires
         is_specialization_v<T<Args...>, std::pair> ||
         is_specialization_v<T<Args...>, std::tuple>
-    mxArray* ToMatlab(T<Args...> val_)
+    mxArray* ToMatlab(const T<Args...>& val_)
     {
-        return ToMatlab(std::array{ val_ });      // forward to container version, to not duplicate logic
+        auto* storage = mxCreateCellMatrix(1, sizeof...(Args));
+        mwIndex i = 0;
+        std::apply([&](const auto&... items) { (mxSetCell(storage, i++, ToMatlab(items)), ...); }, val_);
+        return storage;
     }
     template<class Cont>
     requires
         Container<Cont> && (
             is_specialization_v<typename Cont::value_type, std::pair> ||
             is_specialization_v<typename Cont::value_type, std::tuple>)
-    mxArray* ToMatlab(Cont data_)
+    mxArray* ToMatlab(const Cont& data_)
     {
         static constexpr size_t N = std::tuple_size_v<typename Cont::value_type>;
         size_t nRow = data_.size();
@@ -363,46 +381,17 @@ namespace mxTypes {
             // output cell array
             temp = mxCreateCellMatrix(rCount, cCount);
             mwIndex i = 0;
-            if constexpr (!typeDumpVectorOneAtATime_v<V>)
-            {
-                for (auto&& item : data_)
-                    mxSetCell(temp, i++, ToMatlab(nested_field::getWrapper(item, fields_...)));
-            }
-            else
-            {
-                // iterate backward, remove item that was just converted to matlab
-                i = static_cast<mwSize>(data_.size());
-                for (auto rit = std::rbegin(data_); rit != std::rend(data_); )
-                {
-                    mxSetCell(temp, --i, ToMatlab(nested_field::getWrapper(*rit, fields_...)));
-                    rit = decltype(rit)(data_.erase(std::next(rit).base()));
-                }
-            }
-
+            // Other fields may still need the same records.
+            for (const auto& item : data_)
+                mxSetCell(temp, i++, ToMatlab(nested_field::getWrapper(item, fields_...)));
         }
         else if constexpr (typeToMxClass_v<U> != mxSTRUCT_CLASS)
         {
             // output array
             auto storage = static_cast<U*>(mxGetData(temp = mxCreateUninitNumericMatrix(rCount, cCount, typeToMxClass_v<U>, mxREAL)));
 
-            if (data_.size())
-            {
-                if constexpr (!typeDumpVectorOneAtATime_v<V>)
-                {
-                    for (auto&& item : data_)
-                        (*storage++) = nested_field::getWrapper(item, fields_...);
-                }
-                else
-                {
-                    // iterate backward, remove item that was just converted to matlab
-                    storage += data_.size();
-                    for (auto rit = std::rbegin(data_); rit != std::rend(data_); )
-                    {
-                        (*--storage) = nested_field::getWrapper(*rit, fields_...);
-                        rit = decltype(rit)(data_.erase(std::next(rit).base()));
-                    }
-                }
-            }
+            for (const auto& item : data_)
+                (*storage++) = nested_field::getWrapper(item, fields_...);
         }
         else // NB: if constexpr (typeToMxClass_v<U> == mxSTRUCT_CLASS)
         {

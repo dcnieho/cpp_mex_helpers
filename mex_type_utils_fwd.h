@@ -50,19 +50,22 @@ namespace mxTypes {
 
     //// converters of generic data types to MATLAB variables
     //// to simple variables
-    inline mxArray* ToMatlab(std::string str_);
+    inline mxArray* ToMatlab(const std::string& str_);
 
     template<class T>
     requires std::is_arithmetic_v<T>
     mxArray* ToMatlab(T val_);
 
     template<class Cont, typename... Extras>
-    requires Container<Cont>
+    requires Container<Cont> && (!typeDumpVectorOneAtATime_v<typename Cont::value_type>)
+    mxArray* ToMatlab(const Cont& data_, Extras&& ...extras_);
+    template<class Cont, typename... Extras>
+    requires Container<Cont> && typeDumpVectorOneAtATime_v<typename Cont::value_type>
     mxArray* ToMatlab(Cont data_, Extras&& ...extras_);
     inline mxArray* ToMatlab(std::monostate);
-    template <class... Types>  mxArray* ToMatlab(std::variant<Types...> val_);
-    template <class T>         mxArray* ToMatlab(std::optional<T> val_);
-    template <class T>         mxArray* ToMatlab(std::shared_ptr<T> val_);
+    template <class... Types>  mxArray* ToMatlab(const std::variant<Types...>& val_);
+    template <class T>         mxArray* ToMatlab(const std::optional<T>& val_);
+    template <class T>         mxArray* ToMatlab(const std::shared_ptr<T>& val_);
 
     // associative containers
     // associative key-value container with unique string keys -> matlab struct
@@ -76,7 +79,7 @@ namespace mxTypes {
             )
         &&
             std::is_convertible_v<typename Cont<Args...>::key_type, std::string>
-    mxArray* ToMatlab(Cont<Args...> data_);
+    mxArray* ToMatlab(const Cont<Args...>& data_);
     // sets
     template <template <class...> class Cont, class... Args>
     requires
@@ -84,7 +87,7 @@ namespace mxTypes {
         is_specialization_v<Cont<Args...>, std::unordered_set> ||
         is_specialization_v<Cont<Args...>, std::multiset> ||
         is_specialization_v<Cont<Args...>, std::unordered_multiset>
-    mxArray* ToMatlab(Cont<Args...> data_);
+    mxArray* ToMatlab(const Cont<Args...>& data_);
 
     // std::tuple or std::pair
     // 1. simple std::tuple or std::pair
@@ -92,7 +95,7 @@ namespace mxTypes {
     requires
         is_specialization_v<T<Args...>, std::pair> ||
         is_specialization_v<T<Args...>, std::tuple>
-    mxArray* ToMatlab(T<Args...> val_);
+    mxArray* ToMatlab(const T<Args...>& val_);
     // 2. special implementation for containers (e.g. vectors and arrays
     // containing std::tuple or std::pair)
     template<class Cont>
@@ -100,7 +103,7 @@ namespace mxTypes {
         Container<Cont> && (
             is_specialization_v<typename Cont::value_type, std::pair> ||
             is_specialization_v<typename Cont::value_type, std::tuple>)
-    mxArray* ToMatlab(Cont data_);
+    mxArray* ToMatlab(const Cont& data_);
 
     // generic ToMatlab that converts provided data through type tag dispatch
     template <class T, class U>

@@ -1,5 +1,11 @@
 #pragma once
 #include <optional>
+#include <string_view>
+#include <memory>
+#include <stdexcept>
+#include <functional>
+#include <iterator>
+#include <vector>
 #include <string>
 #include <utility>
 #include <tuple>
@@ -9,7 +15,6 @@
 #include "mex_type_utils_fwd.h"
 #include "is_container_trait.h"
 #include "is_specialization_trait.h"
-#include "replace_specialization_type.h"
 #include "invocable_traits.h"
 
 
@@ -17,6 +22,23 @@ namespace mxTypes
 {
     namespace detail
     {
+        // A converter may borrow text only for the duration of its call.
+        template<class Converter>
+        using ConverterArg = std::decay_t<typename invocable_traits::get<Converter>::template arg_t<0>>;
+        template<class Converter>
+        using ConverterInput = std::conditional_t<std::is_same_v<ConverterArg<Converter>, std::string_view>,
+            std::string, ConverterArg<Converter>>;
+
+        template<class T>
+        concept Sequence = Container<T> && !std::is_same_v<T, std::string>;
+
+        template<class T>
+        void reserveIfSupported(T& out, size_t count)
+        {
+            if constexpr (requires { out.reserve(count); })
+                out.reserve(count);
+        }
+
         inline std::string NumberToOrdinal(size_t number)
         {
             std::string suffix = "th";
@@ -106,10 +128,10 @@ namespace mxTypes
         {
             if constexpr (!std::is_same_v<Converter, std::nullptr_t>)
             {
-                using ConverterInputType = std::decay_t<typename invocable_traits::get<Converter>::template arg_t<0>>;
-                if constexpr (Container<OutputType>)
+                using ConverterInputType = ConverterInput<Converter>;
+                if constexpr (Sequence<OutputType>)
                 {
-                    using InputContainerType = replace_specialization_type_t<OutputType, ConverterInputType>;
+                    using InputContainerType = std::vector<ConverterInputType>;
                     return buildCorrespondingMatlabTypeString_impl<InputContainerType>();
                 }
                 else
@@ -162,7 +184,7 @@ namespace mxTypes
             // not enough arguments provided or empty argument)
             if (idx_ >= static_cast<unsigned int>(nrhs_))
                 out += "Not enough input arguments. Only " + std::to_string(nrhs_ - offset_) + " were provided.";
-            else if(mxIsEmpty(prhs_[idx_]))
+            else if(!prhs_[idx_] || mxIsEmpty(prhs_[idx_]))
                 out += "The provided input argument was empty.";
             else
             {
@@ -219,13 +241,15 @@ namespace mxTypes
         template <typename OutputType, typename Converter>
         bool checkInput(const mxArray* inp_, Converter conv_)
         {
+            if (!inp_)
+                return false;
             if constexpr (!std::is_same_v<Converter, std::nullptr_t>)
             {
                 // check for input data type of converter
-                using ConverterInputType = std::decay_t<typename invocable_traits::get<Converter>::template arg_t<0>>;
-                if constexpr (Container<OutputType>)
+                using ConverterInputType = ConverterInput<Converter>;
+                if constexpr (Sequence<OutputType>)
                 {
-                    using InputContainerType = replace_specialization_type_t<OutputType, ConverterInputType>;
+                    using InputContainerType = std::vector<ConverterInputType>;
                     return checkInput<InputContainerType>(inp_, nullptr);
                 }
                 else
@@ -281,7 +305,8 @@ namespace mxTypes
                     // NB: below checks if mxArray contains exactly the expected type,
                     // it does not check whether type could be acquired losslessly through a cast
                     if constexpr (is_specialization_v<OutputType, std::pair> || is_specialization_v<OutputType, std::tuple>)
-                        return checkInput_tuple(inp_, OutputType(), std::make_index_sequence<std::tuple_size_v<OutputType>>{});
+                        return mxIsCell(inp_) && mxGetM(inp_) == 1 && mxGetN(inp_) == std::tuple_size_v<OutputType> &&
+                            checkInput_tuple(inp_, OutputType(), std::make_index_sequence<std::tuple_size_v<OutputType>>{});
                     else
                         return mxGetClassID(inp_) == typeToMxClass_v<OutputType> && mxIsScalar(inp_);
                 }
@@ -310,28 +335,21 @@ namespace mxTypes
             if constexpr (!std::is_same_v<Converter, std::nullptr_t>)
             {
                 // apply converter function
-                using ConverterInputType = std::decay_t<typename invocable_traits::get<Converter>::template arg_t<0>>;
-                if constexpr (is_specialization_v<ConverterInputType, std::basic_string_view>)
-                    // if a string_view is the input to the converter function, get a
-                    // temporary std::string instead, else we have a lifetime issue.
-                    return std::invoke(conv_, getValue<std::string>(inp_, nullptr));
-                else if constexpr (Container<OutputType>)
+                using ConverterInputType = ConverterInput<Converter>;
+                if constexpr (Sequence<OutputType>)
                 {
                     OutputType out;
+                    const auto n = mxGetNumberOfElements(inp_);
+                    reserveIfSupported(out, n);
                     if (mxIsCell(inp_))
                     {
-                        // recurse to get each contained element
-                        const auto nElem = static_cast<mwIndex>(mxGetNumberOfElements(inp_));
-                        out.reserve(nElem);
-                        for (mwIndex i = 0; i < nElem; i++)
-                            // get each element using non-converter getValue, then invoke converter on it
-                            out.emplace_back(std::invoke(conv_, getValue<ConverterInputType>(mxGetCell(inp_, i)), nullptr));
+                        for (mwIndex i = 0; i < n; ++i)
+                            out.push_back(std::invoke(conv_, getValue<ConverterInputType>(mxGetCell(inp_, i), nullptr)));
                     }
-                    else
+                    else if constexpr (std::is_arithmetic_v<ConverterInputType>)
                     {
-                        auto data = static_cast<ConverterInputType*>(mxGetData(inp_));
-                        auto numel = mxGetNumberOfElements(inp_);
-                        std::transform(data, data + numel, std::back_inserter(out), conv_);
+                        const auto* data = static_cast<const ConverterInputType*>(mxGetData(inp_));
+                        std::transform(data, data + n, std::back_inserter(out), conv_);
                     }
                     return out;
                 }
@@ -364,10 +382,9 @@ namespace mxTypes
                         static_assert(!is_specialization_v<OutputType, std::basic_string_view>, "Can't return a string view, would be dangling");
                         if constexpr (std::is_same_v<OutputType, std::string>)
                         {
-                            char* str = mxArrayToString(inp_);
-                            OutputType out = str;
-                            mxFree(str);
-                            return out;
+                            std::unique_ptr<char, decltype(&mxFree)> str(mxArrayToString(inp_), mxFree);
+                            if (!str) throw std::runtime_error("Cannot convert MATLAB character array");
+                            return str.get();
                         }
                         else
                         {
@@ -375,8 +392,9 @@ namespace mxTypes
                             {
                                 const auto nElem = static_cast<mwIndex>(mxGetNumberOfElements(inp_));
                                 OutputType out;
+                                reserveIfSupported(out, nElem);
                                 for (mwIndex i = 0; i < nElem; i++)
-                                    out.emplace_back(getValue<typename OutputType::value_type>(mxGetCell(inp_, i), nullptr));
+                                    out.push_back(getValue<typename OutputType::value_type>(mxGetCell(inp_, i), nullptr));
                                 return out;
                             }
                             else
@@ -422,6 +440,11 @@ namespace mxTypes
         bool constexpr outputIsOptional = is_specialization_v<OutputType, std::optional>;
         using UnwrappedOutputType = typename unwrapOptional<OutputType>::type;
 
+        if constexpr (detail::Sequence<UnwrappedOutputType>)
+            static_assert(requires(UnwrappedOutputType& out, typename UnwrappedOutputType::value_type value) {
+                out.push_back(std::move(value));
+            }, "FromMatlab requires a sequence with push_back.");
+
         // check converter, if provided
         if constexpr (!std::is_same_v<Converter, std::nullptr_t>)
         {
@@ -429,17 +452,21 @@ namespace mxTypes
             constexpr bool hasError = traits::error != invocable_traits::Error::None;
             invocable_traits::issue_error<traits::error>();
             static_assert(hasError || traits::arity == 1, "A conversion function, if provided, must be unary.");
-            static_assert(hasError || std::is_convertible_v<typename traits::invoke_result_t, UnwrappedOutputType>, "The conversion function's result type cannot be converted to the requested output type.");
+            if constexpr (detail::Sequence<UnwrappedOutputType>)
+                static_assert(hasError || std::is_convertible_v<typename traits::invoke_result_t, typename UnwrappedOutputType::value_type>,
+                              "The converter must return a container element.");
+            else
+                static_assert(hasError || std::is_convertible_v<typename traits::invoke_result_t, UnwrappedOutputType>, "The conversion function's result type cannot be converted to the requested output type.");
         }
 
         // check element exists and is not empty
-        const bool haveElement = idx_ < static_cast<unsigned int>(nrhs) && !mxIsEmpty(prhs[idx_]);
+        const bool haveElement = idx_ < static_cast<unsigned int>(nrhs) && prhs[idx_] && !mxIsEmpty(prhs[idx_]);
         if constexpr (outputIsOptional)
             if (!haveElement)
                 return std::nullopt;
 
         // see if element passes checks. If not, thats an error for an optional value
-        auto inp = prhs[idx_];
+        auto inp = haveElement ? prhs[idx_] : nullptr;
         if (!haveElement || !detail::checkInput<UnwrappedOutputType>(inp, conv_))
             detail::buildAndThrowError<UnwrappedOutputType>(funcID_, idx_, offset_, nrhs, prhs, outputIsOptional, conv_);
 
