@@ -215,13 +215,16 @@ namespace mxTypes {
                 }
                 else
                 {
-                    // iterate backward, remove item that was just converted to matlab
+                    // converters allocate the struct array when they get index 0, so convert that item first
+                    temp = ToMatlab(*std::begin(data_), 0, rCount, cCount, temp, std::forward<Extras>(extras_)...);
+                    // iterate backward over the rest, remove item that was just converted to matlab
                     mwIndex i = nElem;
-                    for (auto rit = std::rbegin(data_); rit != std::rend(data_); )
+                    for (auto rit = std::rbegin(data_); i > 1; )
                     {
                         temp = ToMatlab(*rit, --i, rCount, cCount, temp, std::forward<Extras>(extras_)...);
                         rit = decltype(rit)(data_.erase(std::next(rit).base()));
                     }
+                    data_.clear();
                 }
         }
         return temp;
